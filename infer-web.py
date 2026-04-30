@@ -7,6 +7,12 @@ sys.path.append(now_dir)
 load_dotenv()
 from infer.modules.vc.modules import VC
 from infer.modules.uvr5.modules import uvr
+from infer.modules.one_click import (
+    find_index_for_model,
+    find_latest_model_weight,
+    pick_first_audio_file,
+    sanitize_model_name,
+)
 from infer.lib.train.process_ckpt import (
     change_info,
     extract_small_model,
@@ -23,6 +29,7 @@ import faiss
 import fairseq
 import pathlib
 import json
+import time
 from time import sleep
 from subprocess import Popen
 from random import shuffle
@@ -31,6 +38,7 @@ import traceback
 import threading
 import shutil
 import logging
+from scipy.io import wavfile
 
 
 logging.getLogger("numba").setLevel(logging.WARNING)
@@ -46,6 +54,8 @@ os.makedirs(tmp, exist_ok=True)
 os.makedirs(os.path.join(now_dir, "logs"), exist_ok=True)
 os.makedirs(os.path.join(now_dir, "assets/weights"), exist_ok=True)
 os.environ["TEMP"] = tmp
+ONE_CLICK_DATASET_ROOT = pathlib.Path("logs/one_click_datasets")
+ONE_CLICK_OUTPUT_ROOT = pathlib.Path(tmp) / "one_click"
 warnings.filterwarnings("ignore")
 torch.manual_seed(114514)
 
@@ -806,6 +816,167 @@ def change_f0_method(f0method8):
     return {"visible": visible, "__type__": "update"}
 
 
+def append_status(statuses, message):
+    statuses.append(str(message))
+    return "\n".join(statuses)
+
+
+def prepare_one_click_training_audio(uploaded_audio, model_name):
+    if uploaded_audio is None:
+        raise ValueError("请上传一段自己的声音音频。")
+    dataset_dir = ONE_CLICK_DATASET_ROOT / model_name
+    dataset_dir.mkdir(parents=True, exist_ok=True)
+    source_path = pathlib.Path(uploaded_audio)
+    output_path = dataset_dir / "voice.wav"
+    cmd = (
+        'ffmpeg -y -i "%s" -vn -acodec pcm_s16le -ac 1 -ar 40000 "%s"'
+        % (source_path, output_path)
+    )
+    logger.info("Execute: " + cmd)
+    p = Popen(cmd, shell=True, cwd=now_dir)
+    p.wait()
+    if not output_path.exists():
+        raise RuntimeError("训练音频转换失败，请确认已安装 ffmpeg。")
+    return str(dataset_dir)
+
+
+def mix_vocal_with_instrumental(vocal_path, instrumental_path, output_path):
+    output_path = pathlib.Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = (
+        'ffmpeg -y -i "%s" -i "%s" '
+        '-filter_complex "[0:a][1:a]amix=inputs=2:duration=longest:dropout_transition=0" '
+        '-acodec pcm_s16le "%s"'
+        % (vocal_path, instrumental_path, output_path)
+    )
+    logger.info("Execute: " + cmd)
+    p = Popen(cmd, shell=True, cwd=now_dir)
+    p.wait()
+    if not output_path.exists():
+        raise RuntimeError("混音失败，请确认伴奏和转换后人声文件有效。")
+    return str(output_path)
+
+
+def one_click_train_model(model_name, uploaded_audio):
+    statuses = []
+    try:
+        safe_name = sanitize_model_name(model_name)
+        yield append_status(statuses, "正在校验输入...")
+        if find_latest_model_weight(safe_name, weight_root) is not None:
+            yield append_status(statuses, "已存在同名模型，请换一个模型名称。")
+            return
+        trainset_dir = prepare_one_click_training_audio(uploaded_audio, safe_name)
+        yield append_status(statuses, "训练音频已准备完成。")
+        pretrained_g = (
+            "assets/pretrained_v2/f0G40k.pth"
+            if os.path.exists("assets/pretrained_v2/f0G40k.pth")
+            else ""
+        )
+        pretrained_d = (
+            "assets/pretrained_v2/f0D40k.pth"
+            if os.path.exists("assets/pretrained_v2/f0D40k.pth")
+            else ""
+        )
+        one_click_gpus = gpus if gpus else "-"
+        one_click_rmvpe_gpus = gpus if gpus else "-"
+        for info in train1key(
+            safe_name,
+            "40k",
+            True,
+            trainset_dir,
+            0,
+            max(1, min(config.n_cpu, 4)),
+            "rmvpe",
+            5,
+            20,
+            max(1, default_batch_size),
+            i18n("是"),
+            pretrained_g,
+            pretrained_d,
+            one_click_gpus,
+            i18n("否"),
+            i18n("是"),
+            "v2",
+            one_click_rmvpe_gpus,
+        ):
+            yield append_status(statuses, info)
+        yield append_status(statuses, "模型训练完成，请在下方生成歌曲区域刷新并选择模型。")
+    except Exception as exc:
+        logger.warning(traceback.format_exc())
+        yield append_status(statuses, "训练失败：%s" % exc)
+
+
+def one_click_generate_song(song_audio, selected_model):
+    statuses = []
+    try:
+        if song_audio is None:
+            raise ValueError("请上传一首歌曲。")
+        if not selected_model:
+            raise ValueError("请选择一个声音模型。")
+        run_dir = ONE_CLICK_OUTPUT_ROOT / str(int(time.time()))
+        input_dir = run_dir / "input"
+        vocal_dir = run_dir / "vocals"
+        instrumental_dir = run_dir / "instrumentals"
+        converted_dir = run_dir / "converted"
+        for path in [input_dir, vocal_dir, instrumental_dir, converted_dir]:
+            path.mkdir(parents=True, exist_ok=True)
+        song_source = pathlib.Path(song_audio)
+        song_input = input_dir / song_source.name
+        shutil.copy(song_source, song_input)
+        yield append_status(statuses, "正在分离人声和伴奏..."), None
+        model_name = uvr5_names[0] if uvr5_names else ""
+        if not model_name:
+            raise RuntimeError("未找到 UVR 模型，请先下载 UVR 权重。")
+        for info in uvr(
+            model_name,
+            str(input_dir.resolve()),
+            str(vocal_dir.resolve()),
+            [],
+            str(instrumental_dir.resolve()),
+            10,
+            "wav",
+        ):
+            yield append_status(statuses, info), None
+        vocal_path = pick_first_audio_file(vocal_dir)
+        instrumental_path = pick_first_audio_file(instrumental_dir)
+        if vocal_path is None or instrumental_path is None:
+            raise RuntimeError("人声或伴奏分离结果不存在。")
+        yield append_status(statuses, "正在加载声音模型并转换人声..."), None
+        vc.get_vc(selected_model)
+        index_path = find_index_for_model(
+            pathlib.Path(selected_model).stem, [index_root, outside_index_root]
+        )
+        info, audio_opt = vc.vc_single(
+            0,
+            str(vocal_path),
+            0,
+            None,
+            "rmvpe",
+            index_path,
+            None,
+            0.66,
+            3,
+            0,
+            1,
+            0.33,
+        )
+        yield append_status(statuses, info), None
+        if audio_opt is None or audio_opt[0] is None:
+            raise RuntimeError("人声转换失败。")
+        converted_path = converted_dir / "converted_vocal.wav"
+        wavfile.write(str(converted_path), audio_opt[0], audio_opt[1])
+        yield append_status(statuses, "正在混音生成最终歌曲..."), None
+        final_path = mix_vocal_with_instrumental(
+            converted_path,
+            instrumental_path,
+            run_dir / "final_mix.wav",
+        )
+        yield append_status(statuses, "生成完成。"), final_path
+    except Exception as exc:
+        logger.warning(traceback.format_exc())
+        yield append_status(statuses, "生成失败：%s" % exc), None
+
+
 with gr.Blocks(title="RVC WebUI") as app:
     gr.Markdown("## RVC WebUI")
     gr.Markdown(
@@ -814,6 +985,60 @@ with gr.Blocks(title="RVC WebUI") as app:
         )
     )
     with gr.Tabs():
+        with gr.TabItem(i18n("一键生成")):
+            gr.Markdown(
+                i18n(
+                    "面向普通用户的一键流程：先创建声音模型，再上传歌曲生成成品。请只上传自己拥有权利或已获得授权的声音。"
+                )
+            )
+            with gr.Row():
+                with gr.Column():
+                    gr.Markdown("### " + i18n("创建我的声音模型"))
+                    one_click_model_name = gr.Textbox(
+                        label=i18n("模型名称"), placeholder="例如：我的声音"
+                    )
+                    one_click_voice_audio = gr.Audio(
+                        label=i18n("上传一段自己的声音音频"), type="filepath"
+                    )
+                    one_click_train_button = gr.Button(
+                        i18n("开始一键训练"), variant="primary"
+                    )
+                    one_click_train_status = gr.Textbox(
+                        label=i18n("训练进度"), lines=10
+                    )
+                with gr.Column():
+                    gr.Markdown("### " + i18n("生成我的歌曲"))
+                    one_click_song_audio = gr.Audio(
+                        label=i18n("上传歌曲"), type="filepath"
+                    )
+                    one_click_model = gr.Dropdown(
+                        label=i18n("选择声音模型"), choices=sorted(names)
+                    )
+                    one_click_refresh = gr.Button(i18n("刷新模型列表"))
+                    one_click_generate_button = gr.Button(
+                        i18n("开始一键生成"), variant="primary"
+                    )
+                    one_click_generate_status = gr.Textbox(
+                        label=i18n("生成进度"), lines=10
+                    )
+                    one_click_output = gr.Audio(label=i18n("最终歌曲"), type="filepath")
+            one_click_train_button.click(
+                one_click_train_model,
+                [one_click_model_name, one_click_voice_audio],
+                one_click_train_status,
+                api_name="one_click_train_model",
+            )
+            one_click_refresh.click(
+                lambda: change_choices()[0],
+                inputs=[],
+                outputs=[one_click_model],
+            )
+            one_click_generate_button.click(
+                one_click_generate_song,
+                [one_click_song_audio, one_click_model],
+                [one_click_generate_status, one_click_output],
+                api_name="one_click_generate_song",
+            )
         with gr.TabItem(i18n("模型推理")):
             with gr.Row():
                 sid0 = gr.Dropdown(label=i18n("推理音色"), choices=sorted(names))
